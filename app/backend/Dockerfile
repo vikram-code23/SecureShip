@@ -8,6 +8,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
 
+RUN addgroup --system app && adduser --system --ingroup app app
+
+USER app
+
 EXPOSE 5000
 
 CMD ["python","app.py"]
