@@ -1,0 +1,40 @@
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: secureship-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: secureship
+      MYSQL_USER: secureship
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./app/database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p$${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./app/backend
+    container_name: secureship-backend
+    restart: unless-stopped
+    environment:
+      DB_HOST: mysql
+      DB_USER: secureship
+      DB_PASSWORD: ${MYSQL_PASSWORD}
+      DB_NAME: secureship
+    ports:
+      - "5000:5000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+volumes:
+  mysql_data:
