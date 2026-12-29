@@ -19,7 +19,7 @@ env:
 
 jobs:
 
-  # 1. Gitleaks
+  # 1. Gitleaks Secret Scan
   secrets-scan:
     name: Gitleaks Secret Scan
     runs-on: ubuntu-latest
@@ -74,7 +74,7 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
-  # 4. Build + Image Scans
+  # 4. Docker Build + Image Scans
   build-scan:
     name: Docker Build and Trivy Scan
     runs-on: ubuntu-latest
@@ -154,15 +154,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      # Authenticate to AWS using GitHub OIDC
       - name: Configure AWS Credentials using OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
+      # Login to Amazon ECR
       - name: Login to Amazon ECR
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
 
+      # Publish Backend
       - name: Publish Backend to ECR
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
@@ -172,6 +175,7 @@ jobs:
             ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
             ${{ env.BACKEND_IMAGE }}:latest
 
+      # Publish Frontend
       - name: Publish Frontend to ECR
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
