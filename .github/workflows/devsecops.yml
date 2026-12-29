@@ -1,3 +1,4 @@
+
 name: SecureShip DevSecOps Pipeline
 
 on:
@@ -11,8 +12,10 @@ permissions:
   contents: read
 
 env:
-  BACKEND_IMAGE: ghcr.io/${{ github.repository_owner }}/secureship-backend
-  FRONTEND_IMAGE: ghcr.io/${{ github.repository_owner }}/secureship-frontend
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+  BACKEND_IMAGE: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/secureship-backend
+  FRONTEND_IMAGE: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/secureship-frontend
 
 jobs:
 
@@ -31,7 +34,7 @@ jobs:
             zricethezav/gitleaks:v8.24.2 \
             detect --source=/repo --redact --exit-code 1
 
-  # 2. Semgrep
+  # 2. Semgrep SAST
   sast:
     name: Semgrep SAST
     runs-on: ubuntu-latest
@@ -102,7 +105,7 @@ jobs:
           scanners: vuln
           exit-code: "1"
 
-  # 5. OWASP ZAP
+  # 5. OWASP ZAP DAST
   dast:
     name: OWASP ZAP DAST
     runs-on: ubuntu-latest
@@ -137,26 +140,30 @@ jobs:
         if: always()
         run: docker rm -f secureship-test || true
 
-  # 6. Publish Both Images
+  # 6. Publish Images to AWS ECR using OIDC
   publish:
-    name: Publish Images to GHCR
+    name: Publish Images to AWS ECR
     runs-on: ubuntu-latest
     needs: [build-scan, dast]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
     permissions:
       contents: read
-      packages: write
+      id-token: write
+
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - name: Login to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+      - name: Configure AWS Credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
 
-      - name: Publish Backend
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Publish Backend to ECR
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: app/backend
@@ -165,7 +172,7 @@ jobs:
             ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
             ${{ env.BACKEND_IMAGE }}:latest
 
-      - name: Publish Frontend
+      - name: Publish Frontend to ECR
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: app/frontend
@@ -173,4 +180,3 @@ jobs:
           tags: |
             ${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
             ${{ env.FRONTEND_IMAGE }}:latest
-
