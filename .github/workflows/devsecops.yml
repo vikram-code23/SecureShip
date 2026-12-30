@@ -153,48 +153,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      
-      - name: Debug GitHub OIDC Claims
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import os
-          import json
-          import base64
-          import urllib.request
-          import urllib.parse
-
-          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-          token_request_token = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
-
-          parsed = urllib.parse.urlsplit(url)
-          query = dict(urllib.parse.parse_qsl(parsed.query))
-          query["audience"] = "sts.amazonaws.com"
-
-          request_url = urllib.parse.urlunsplit((
-              parsed.scheme,
-              parsed.netloc,
-              parsed.path,
-              urllib.parse.urlencode(query),
-              parsed.fragment
-          ))
-
-          request = urllib.request.Request(
-              request_url,
-              headers={"Authorization": f"Bearer {token_request_token}"}
-          )
-
-          with urllib.request.urlopen(request) as response:
-              token = json.loads(response.read())["value"]
-
-          payload = token.split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-          claims = json.loads(base64.urlsafe_b64decode(payload))
-
-          print("OIDC ISS:", claims.get("iss"))
-          print("OIDC AUD:", claims.get("aud"))
-          print("OIDC SUB:", claims.get("sub"))
-          PY
 
       # Authenticate to AWS using GitHub OIDC
       - name: Configure AWS Credentials using OIDC
@@ -226,3 +184,175 @@ jobs:
           tags: |
             ${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
             ${{ env.FRONTEND_IMAGE }}:latest
+
+  # 7. Deploy to AWS EC2 using SSM
+  deploy:
+    name: Deploy to AWS EC2
+    runs-on: ubuntu-latest
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      BACKEND_IMAGE: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/secureship-backend
+      FRONTEND_IMAGE: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/secureship-frontend
+
+    steps:
+      - name: Configure AWS Credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Prepare remote deployment script
+        shell: bash
+        run: |
+          cat > /tmp/deploy.sh <<'REMOTE'
+          #!/bin/bash
+          set -euo pipefail
+
+          REGION="__REGION__"
+          ACCOUNT_ID="__ACCOUNT_ID__"
+          BACKEND_IMAGE="__BACKEND_IMAGE__:__SHA__"
+          FRONTEND_IMAGE="__FRONTEND_IMAGE__:__SHA__"
+
+          echo "Logging in to ECR..."
+          aws ecr get-login-password --region "$REGION" |
+            docker login --username AWS --password-stdin \
+            "$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com"
+
+          echo "Retrieving database credentials..."
+          SECRET_JSON=$(aws secretsmanager get-secret-value \
+            --secret-id secureship/rds/mysql \
+            --query SecretString \
+            --output text \
+            --region "$REGION")
+
+          DB_PASSWORD=$(python3 -c \
+            'import json,sys; print(json.load(sys.stdin)["admin"])' \
+            <<< "$SECRET_JSON")
+
+          unset SECRET_JSON
+
+          mkdir -p /opt/secureship
+          chmod 700 /opt/secureship
+          umask 077
+
+          printf 'DB_HOST=%s\nDB_USER=admin\nDB_PASSWORD=%s\nDB_NAME=secureship\n' \
+            "secureship-mysql.c3aawi4won1o.ap-south-1.rds.amazonaws.com" \
+            "$DB_PASSWORD" > /opt/secureship/backend.env
+
+          unset DB_PASSWORD
+
+          echo "Pulling application images..."
+          docker pull "$BACKEND_IMAGE"
+          docker pull "$FRONTEND_IMAGE"
+
+          echo "Replacing old containers..."
+          docker rm -f secureship-backend secureship-frontend 2>/dev/null || true
+
+          docker run -d \
+            --name secureship-backend \
+            --restart unless-stopped \
+            --env-file /opt/secureship/backend.env \
+            -p 5000:5000 \
+            "$BACKEND_IMAGE"
+
+          docker run -d \
+            --name secureship-frontend \
+            --restart unless-stopped \
+            -p 8080:8080 \
+            "$FRONTEND_IMAGE"
+
+          echo "Checking application health..."
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5000/health >/dev/null &&
+               curl -fsS http://127.0.0.1:8080/ >/dev/null; then
+              echo "SecureShip deployment successful!"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "Deployment health check failed."
+          docker ps -a
+          docker logs --tail 50 secureship-backend || true
+          docker logs --tail 50 secureship-frontend || true
+          exit 1
+          REMOTE
+
+          export DEPLOY_SHA="${GITHUB_SHA}"
+
+          python3 - <<'PY'
+          import os
+          import json
+
+          with open("/tmp/deploy.sh") as f:
+              script = f.read()
+
+          replacements = {
+              "__REGION__": os.environ["AWS_REGION"],
+              "__ACCOUNT_ID__": os.environ["AWS_ACCOUNT_ID"],
+              "__BACKEND_IMAGE__": os.environ["BACKEND_IMAGE"],
+              "__FRONTEND_IMAGE__": os.environ["FRONTEND_IMAGE"],
+              "__SHA__": os.environ["DEPLOY_SHA"]
+          }
+
+          for key, value in replacements.items():
+              script = script.replace(key, value)
+
+          with open("/tmp/ssm-parameters.json", "w") as f:
+              json.dump({"commands": [script]}, f)
+          PY
+
+      - name: Deploy to ASG EC2 through SSM
+        shell: bash
+        run: |
+          COMMAND_ID=$(aws ssm send-command \
+            --document-name "AWS-RunShellScript" \
+            --targets "Key=tag:Role,Values=SecureShip-App" \
+            --parameters file:///tmp/ssm-parameters.json \
+            --timeout-seconds 900 \
+            --max-concurrency "1" \
+            --max-errors "0" \
+            --comment "SecureShip deployment ${GITHUB_SHA}" \
+            --region "$AWS_REGION" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          for i in $(seq 1 60); do
+            STATUS=$(aws ssm list-command-invocations \
+              --command-id "$COMMAND_ID" \
+              --details \
+              --region "$AWS_REGION" \
+              --query "CommandInvocations[0].Status" \
+              --output text)
+
+            echo "Deployment status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              echo "SecureShip deployed successfully!"
+              exit 0
+            fi
+
+            if [[ "$STATUS" == "Failed" || "$STATUS" == "Cancelled" || "$STATUS" == "TimedOut" ]]; then
+              aws ssm list-command-invocations \
+                --command-id "$COMMAND_ID" \
+                --details \
+                --region "$AWS_REGION"
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          echo "Deployment timed out waiting for SSM."
+          exit 1
