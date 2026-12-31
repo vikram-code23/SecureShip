@@ -145,7 +145,7 @@ jobs:
     name: Publish Images to AWS ECR
     runs-on: ubuntu-latest
     needs: [build-scan, dast]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
 
     permissions:
       contents: read
@@ -154,18 +154,15 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      # Authenticate to AWS using GitHub OIDC
       - name: Configure AWS Credentials using OIDC
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      # Login to Amazon ECR
       - name: Login to Amazon ECR
-        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd
 
-      # Publish Backend
       - name: Publish Backend to ECR
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
@@ -175,7 +172,6 @@ jobs:
             ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
             ${{ env.BACKEND_IMAGE }}:latest
 
-      # Publish Frontend
       - name: Publish Frontend to ECR
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
@@ -239,15 +235,46 @@ jobs:
 
           unset SECRET_JSON
 
+          echo "Retrieving admin authentication credentials..."
+          ADMIN_SECRET_JSON=$(aws secretsmanager get-secret-value \
+            --secret-id secureship/admin/auth \
+            --query SecretString \
+            --output text \
+            --region "$REGION")
+
+          ADMIN_USERNAME=$(python3 -c \
+            'import json,sys; print(json.load(sys.stdin)["ADMIN_USERNAME"])' \
+            <<< "$ADMIN_SECRET_JSON")
+
+          ADMIN_PASSWORD_HASH=$(python3 -c \
+            'import json,sys; print(json.load(sys.stdin)["ADMIN_PASSWORD_HASH"])' \
+            <<< "$ADMIN_SECRET_JSON")
+
+          FLASK_SECRET_KEY=$(python3 -c \
+            'import json,sys; print(json.load(sys.stdin)["SECRET_KEY"])' \
+            <<< "$ADMIN_SECRET_JSON")
+
+          unset ADMIN_SECRET_JSON
+
+          if [[ -z "$ADMIN_USERNAME" || -z "$ADMIN_PASSWORD_HASH" || -z "$FLASK_SECRET_KEY" ]]; then
+            echo "Admin authentication configuration is incomplete."
+            exit 1
+          fi
+
           mkdir -p /opt/secureship
           chmod 700 /opt/secureship
           umask 077
 
-          printf 'DB_HOST=%s\nDB_USER=admin\nDB_PASSWORD=%s\nDB_NAME=secureship\n' \
+          printf 'DB_HOST=%s\nDB_USER=admin\nDB_PASSWORD=%s\nDB_NAME=secureship\nADMIN_USERNAME=%s\nADMIN_PASSWORD_HASH=%s\nSECRET_KEY=%s\nSESSION_COOKIE_SECURE=true\n' \
             "secureship-mysql.c3aawi4won1o.ap-south-1.rds.amazonaws.com" \
-            "$DB_PASSWORD" > /opt/secureship/backend.env
+            "$DB_PASSWORD" \
+            "$ADMIN_USERNAME" \
+            "$ADMIN_PASSWORD_HASH" \
+            "$FLASK_SECRET_KEY" > /opt/secureship/backend.env
 
-          unset DB_PASSWORD
+          chmod 600 /opt/secureship/backend.env
+
+          unset DB_PASSWORD ADMIN_USERNAME ADMIN_PASSWORD_HASH FLASK_SECRET_KEY
 
           echo "Pulling application images..."
           docker pull "$BACKEND_IMAGE"
