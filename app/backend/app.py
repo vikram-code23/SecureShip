@@ -71,7 +71,7 @@ def csrf_required():
     stored_token = session.get("csrf_token", "")
 
     return (
-        bool(submitted_token)
+        isinstance(submitted_token, str) and submitted_token.strip().lower() not in ("", "nan", "none", "null", "false", "0")
         and bool(stored_token)
         and hmac.compare_digest(submitted_token, stored_token)
     )
